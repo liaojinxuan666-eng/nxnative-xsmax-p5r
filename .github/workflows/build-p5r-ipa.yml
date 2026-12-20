@@ -1,0 +1,153 @@
+name: Build P5R IPA (iPhone XS Max / A12 / iOS 18.5 Rootless)
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: 'P5R 版本 (01004B10157F2000 港版中文 / 01005CA01580E000 美欧版)'
+        required: true
+        default: '01004B10157F2000'
+        type: choice
+        options:
+          - '01004B10157F2000'
+          - '01005CA01580E000'
+      fps:
+        description: '默认帧率上限（XS Max 强烈推荐 30）'
+        required: true
+        default: '30'
+        type: choice
+        options:
+          - '30'
+          - '60'
+      base_nsp_url:
+        description: '基础版 NSP 直链（留空则自动读取 Secret: P5R_BASE_URL）'
+        required: false
+        default: ''
+      update_nsp_url:
+        description: '1.0.2 更新补丁 NSP 直链（留空则自动读取 Secret: P5R_UPDATE_URL）'
+        required: false
+        default: ''
+      keys_url:
+        description: 'prod.keys 直链（留空则自动读取 Secret: PROD_KEYS_B64 或 PROD_KEYS_URL）'
+        required: false
+        default: ''
+      bundle_id:
+        description: '自定义 Bundle ID（留空使用默认 org.nxnative.<titleid>）'
+        required: false
+        default: ''
+
+jobs:
+  build-p5r-ipa:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          df -h
+          sudo rm -rf /Applications/Xcode_15*.app /Applications/Xcode_16.0*.app /Applications/Xcode_16.1*.app 2>/dev/null || true
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/android-sdk /opt/homebrew/Caskroom 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install macOS build dependencies
+        run: |
+          brew install xcodegen zstd spirv-cross
+          python3 -m pip install --user --break-system-packages lz4 capstone fonttools
+
+      - name: Download user-supplied NSPs and prod.keys (never logged)
+        env:
+          INPUT_BASE: ${{ github.event.inputs.base_nsp_url }}
+          INPUT_UPD: ${{ github.event.inputs.update_nsp_url }}
+          INPUT_KEYS: ${{ github.event.inputs.keys_url }}
+          SECRET_BASE: ${{ secrets.P5R_BASE_URL }}
+          SECRET_UPD: ${{ secrets.P5R_UPDATE_URL }}
+          SECRET_KEYS_URL: ${{ secrets.PROD_KEYS_URL }}
+          SECRET_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          EDITION: ${{ github.event.inputs.edition }}
+        run: |
+          set -euo pipefail
+          WORK_NSP="$RUNNER_TEMP/p5r_nsp"
+          mkdir -p "$WORK_NSP"
+
+          BASE_URL="${INPUT_BASE:-$SECRET_BASE}"
+          UPD_URL="${INPUT_UPD:-$SECRET_UPD}"
+          KEYS_URL="${INPUT_KEYS:-$SECRET_KEYS_URL}"
+
+          if [ -z "$BASE_URL" ] || [ -z "$UPD_URL" ]; then
+            echo "::error::请先在仓库 Settings -> Secrets -> Actions 中配置 P5R_BASE_URL 和 P5R_UPDATE_URL（或在手动触发时填入直链）。"
+            exit 1
+          fi
+
+          if [ -n "$SECRET_KEYS_B64" ]; then
+            printf '%s' "$SECRET_KEYS_B64" | base64 --decode > "$RUNNER_TEMP/prod.keys"
+          elif [ -n "$KEYS_URL" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/prod.keys" "$KEYS_URL"
+          else
+            echo "::error::请先配置 Secret: PROD_KEYS_B64（prod.keys 的 Base64 内容）或 PROD_KEYS_URL。"
+            exit 1
+          fi
+
+          if [ "$EDITION" = "01004B10157F2000" ]; then
+            UPD_TID="01004B10157F2800"
+          else
+            UPD_TID="01005CA01580E800"
+          fi
+
+          echo "Downloading Base NSP..."
+          curl -fL --retry 3 --progress-bar -o "$WORK_NSP/P5R[${EDITION}][v0].nsp" "$BASE_URL"
+          echo "Downloading Update 1.0.2 (v65536) NSP..."
+          curl -fL --retry 3 --progress-bar -o "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp" "$UPD_URL"
+          ls -lh "$WORK_NSP"
+          df -h
+
+      - name: Build lightweight P5R IPA for A12 + Rootless Jailbreak (NX_TROLLSTORE=1)
+        env:
+          NX_TROLLSTORE: '1'
+          DM_REBUILD_XLATE: '1'
+          DM_BOOTSTRAP_TABLES: '1'
+          DM_DELETE_NSPS_AFTER_EXTRACT: '1'
+          DM_SKIP_SPACE_CHECK: '1'
+          P5R_FPS: ${{ github.event.inputs.fps }}
+          CUSTOM_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/out"
+          mkdir -p "$OUT_DIR"
+          ARGS=(
+            "$RUNNER_TEMP/p5r_nsp"
+            -k "$RUNNER_TEMP/prod.keys"
+            -o "$OUT_DIR/P5R-A12-iOS18-rootless.ipa"
+            --env-file "dm/ios/env-a12-p5r.txt"
+          )
+          if [ -n "$CUSTOM_BUNDLE_ID" ]; then
+            ARGS+=(--bundle-id "$CUSTOM_BUNDLE_ID")
+          fi
+          python3 scripts/build_ipa_from_nsp.py "${ARGS[@]}"
+          ls -lh "$OUT_DIR"
+
+      - name: Upload IPA and boot_config.xml artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: P5R-A12-iOS18-rootless-${{ github.event.inputs.edition }}
+          path: |
+            ${{ runner.temp }}/out/P5R-A12-iOS18-rootless.ipa
+            ${{ runner.temp }}/out/P5R-A12-iOS18-rootless.json
+            ${{ runner.temp }}/out/P5R-A12-iOS18-rootless.entitlements.plist
+            ${{ runner.temp }}/out/boot_config.xml
+          retention-days: 3
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-failed
+          path: ${{ runner.temp }}/p5r_nsp/*_build/logs/
+          retention-days: 3

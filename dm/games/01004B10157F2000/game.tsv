@@ -1,0 +1,45 @@
+# Persona 5 Royal 1.0.2 (Asia / Chinese / Korean), SDK 13.3.2. Atlus GFD / Needle, NVN, CRI middleware.
+# Same main/subsdk0/sdk build IDs as US/EU 1.0.2; ships CPK/ALL_ASIA.CPK instead of CPK/ALL_USEU.CPK.
+# Adapted for Apple A12 (iPhone XS Max) + iOS 18.5 rootless jailbreak.
+
+# ---- Identity ----
+title_id	01004B10157F2000
+program_id	01004B10157F2000
+
+# ---- App ----
+name	Persona 5 Royal
+ipa	Persona5Royal-Asia.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v65536	1.0.2	main=d4b150b29a931cd381e2a30318fc299f	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	CPK/ALL_ASIA.CPK
+zip_store	.cpk:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+mem_used	0x4c00000
+
+# ---- NVN driver constant segments ----
+nvn_tex_base	0x20
+nvn_tex_slots	32
+nvn_samp_base	0x568
+nvn_img_base	0x120
+nvn_img_slots	8
+nvn_ssbo_bases	vs=0x110 ps=0x510 cs=0x310
+depth_mode	zero
+device_api	55.15
+
+# ---- Shader split ----
+shader_groups	/CPK/=cpk /app_config/=appconfig
+shader_note	Persona 5 Royal Asia shaders

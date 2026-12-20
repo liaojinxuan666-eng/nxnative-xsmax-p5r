@@ -1,0 +1,6 @@
+# Default runtime switches for iPhone XS Max (Apple A12 / 4 GB RAM) running Persona 5 Royal.
+# Overridable on-device by placing a custom Documents/env.txt in the app's Documents folder.
+# Handheld mode (720p) keeps framebuffer and GPU memory comfortably inside 4 GB RAM.
+DM_OPMODE=0
+# Transcode BC1-3 textures on GPU into ASTC 4x4 (4x smaller VRAM than RGBA8 on A12).
+DM_NO_BC_ASTC=all

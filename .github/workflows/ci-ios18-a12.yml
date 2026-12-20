@@ -1,0 +1,74 @@
+name: CI (iOS 18.5 / A12 / P5R)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify-ios-a12:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and show SDKs
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos clang --version
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build .NET tools (dmsh_xlate & nx_extract)
+        run: |
+          dotnet build dm/gfx/tools/dmsh_xlate -c Release -o /tmp/dmsh_xlate_ci -v minimal -nologo
+          dotnet build dm/tools/nx_extract -c Release -o /tmp/nx_extract_ci -v minimal -nologo
+          /tmp/dmsh_xlate_ci/dmsh_xlate --source-sha
+
+      - name: Cross-compile all iOS/host sources for arm64-apple-ios17.0 (-mcpu=apple-a12) across all profiles
+        run: |
+          python3 scripts/check_ios17_compile.py --all-profiles --all-sources
+
+      - name: Run C unit tests (nvn_tex LINEAR_RENDER_TARGET & BC1-3 -> ASTC 4x4)
+        run: |
+          clang -Wall -Wextra -Werror -O2 -Idm/gfx/nvn/include -Idm/gfx/nvn -Idm/gfx/tex \
+            -x c - dm/gfx/nvn/nvn_tex.c dm/gfx/tex/nvn_bc2astc.c -o /tmp/test_a12_p5r <<'EOF'
+          #include <assert.h>
+          #include <stdio.h>
+          #include "nvn_tex.h"
+          #include "nvn_bc2astc.h"
+          int main(void) {
+              nvn_texdesc d = {0};
+              d.target = 1; d.width = 16; d.height = 16; d.depth = 1; d.levels = 1;
+              d.format = 0x25; d.flags = 0x44; d.stride = 64;
+              nvn_texlayout L = {0};
+              nvn_tex_layout(&d, &L);
+              assert(L.size == 1024);
+              uint32_t pf = 0; int kind = 0;
+              assert(nvn_bc_astc_fmt(0x42, &pf, &kind) && pf == 204 && kind == 1);
+              assert(nvn_bc_astc_fmt(0x48, &pf, &kind) && pf == 186 && kind == 3);
+              uint8_t bc[16] = {0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0xf8, 0x1f, 0x00, 0x55, 0xaa, 0x55, 0xaa};
+              uint8_t astc[16] = {0};
+              assert(nvn_bc2astc(0x44, bc, 16, 4, 4, astc, 16) == 0);
+              uint8_t zblk[16] = {0};
+              nvn_astc_zero_block(zblk);
+              int nz = 0; for (int i = 0; i < 16; i++) nz |= zblk[i];
+              assert(nz != 0);
+              printf("A12/P5R C unit tests passed.\n");
+              return 0;
+          }
+          EOF
+          /tmp/test_a12_p5r
+
+      - name: Verify Python tools & P5R profiles
+        run: |
+          python3 -m py_compile dm/games/game.py dm/gfx/tools/dmsh_build.py dm/gfx/tools/shader_split.py dm/gfx/tools/cpk.py dm/tools/romfs.py scripts/build_ipa_from_nsp.py scripts/check_ios17_compile.py
+          DM_GAME=01004B10157F2000 python3 -c "import sys; sys.path.insert(0, 'dm/gfx/tools'); import shader_split, cpk; assert callable(shader_split.needle_shaders) and callable(cpk.files); print('Asia P5R profile + Needle/CPK OK')"
+          DM_GAME=01005CA01580E000 python3 -c "import sys; sys.path.insert(0, 'dm/gfx/tools'); import shader_split, cpk; assert callable(shader_split.needle_shaders) and callable(cpk.files); print('US/EU P5R profile + Needle/CPK OK')"

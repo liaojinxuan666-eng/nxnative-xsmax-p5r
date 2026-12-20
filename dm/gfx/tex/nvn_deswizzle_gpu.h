@@ -1,0 +1,10 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#import <Metal/Metal.h>
+#include "nvn_deswizzle.h"
+
+int nvn_deswz_gpu_init(id<MTLDevice> dev);
+int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, uint64_t src_off,
+                         const nvn_texdesc *d, unsigned level, unsigned layer,
+                         id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch);
