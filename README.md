@@ -39,9 +39,11 @@
 
 在手机浏览器打开本仓库 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**，添加 3 个 Secret：
 
-1. `P5R_BASE_URL`：你的 P5R **基础版 NSP**（`v0`）直链（支持 `curl -L` 直接下载的网盘直链/对象存储临时链接）。
-2. `P5R_UPDATE_URL`：你的 P5R **1.0.2 更新补丁 NSP**（`v65536`）直链。
-3. `PROD_KEYS_B64`：你的 Switch `prod.keys` 文件做 Base64 编码后的文本（或者改用 `PROD_KEYS_URL` 填直链）。
+1. `P5R_BASE_URL`：你的 P5R **基础版 NSP**（`v0`）链接（**直接支持 Google Drive 分享链接**，或任意 `curl -L` 直链）。
+2. `P5R_UPDATE_URL`：你的 P5R **1.0.2 更新补丁 NSP**（`v65536`）链接（同上，支持 Google Drive 分享链接）。
+3. `PROD_KEYS_URL`：你的 `prod.keys` 的 Google Drive 分享链接或直链（或者改用 `PROD_KEYS_B64` 填 Base64 文本）。
+
+> **使用 Google Drive 时**：在网盘里把这 3 个文件的共享权限**临时**改为「知道链接的任何人 → 查看者」，直接复制分享链接填进 Secrets；等 Actions 的「Download」步骤跑完进入编译阶段后，就可以立刻把共享权限改回「受限（私有）」。
 
 ### 第 2 步：在手机上触发 GitHub Actions 编译 IPA
 

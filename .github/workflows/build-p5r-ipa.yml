@@ -60,7 +60,7 @@ jobs:
       - name: Install macOS build dependencies
         run: |
           brew install xcodegen zstd spirv-cross
-          python3 -m pip install --user --break-system-packages lz4 capstone fonttools
+          python3 -m pip install --user --break-system-packages lz4 capstone fonttools gdown
 
       - name: Download user-supplied NSPs and prod.keys (never logged)
         env:
@@ -77,19 +77,42 @@ jobs:
           WORK_NSP="$RUNNER_TEMP/p5r_nsp"
           mkdir -p "$WORK_NSP"
 
+          fetch_file() {
+            local url="$1"
+            local out="$2"
+            case "$url" in
+              *drive.google.com*|*drive.usercontent.google.com*)
+                python3 -m gdown --fuzzy "$url" -O "$out"
+                ;;
+              *)
+                curl -fL --retry 3 --progress-bar -o "$out" "$url"
+                ;;
+            esac
+          }
+
+          check_nsp() {
+            local f="$1"
+            local magic
+            magic=$(head -c 4 "$f" | tr -cd '[:print:]')
+            if [ "$magic" != "PFS0" ]; then
+              echo "::error::下载到的文件不是有效的 NSP（文件头为 '$magic' 而非 PFS0）。如果是 Google Drive 链接，请确认权限已临时设为「知道链接的任何人可查看」。"
+              exit 1
+            fi
+          }
+
           BASE_URL="${INPUT_BASE:-$SECRET_BASE}"
           UPD_URL="${INPUT_UPD:-$SECRET_UPD}"
           KEYS_URL="${INPUT_KEYS:-$SECRET_KEYS_URL}"
 
           if [ -z "$BASE_URL" ] || [ -z "$UPD_URL" ]; then
-            echo "::error::请先在仓库 Settings -> Secrets -> Actions 中配置 P5R_BASE_URL 和 P5R_UPDATE_URL（或在手动触发时填入直链）。"
+            echo "::error::请先在仓库 Settings -> Secrets -> Actions 中配置 P5R_BASE_URL 和 P5R_UPDATE_URL（支持 Google Drive 分享链接或直链）。"
             exit 1
           fi
 
           if [ -n "$SECRET_KEYS_B64" ]; then
             printf '%s' "$SECRET_KEYS_B64" | base64 --decode > "$RUNNER_TEMP/prod.keys"
           elif [ -n "$KEYS_URL" ]; then
-            curl -fL --retry 3 -o "$RUNNER_TEMP/prod.keys" "$KEYS_URL"
+            fetch_file "$KEYS_URL" "$RUNNER_TEMP/prod.keys"
           else
             echo "::error::请先配置 Secret: PROD_KEYS_B64（prod.keys 的 Base64 内容）或 PROD_KEYS_URL。"
             exit 1
@@ -102,9 +125,11 @@ jobs:
           fi
 
           echo "Downloading Base NSP..."
-          curl -fL --retry 3 --progress-bar -o "$WORK_NSP/P5R[${EDITION}][v0].nsp" "$BASE_URL"
+          fetch_file "$BASE_URL" "$WORK_NSP/P5R[${EDITION}][v0].nsp"
+          check_nsp "$WORK_NSP/P5R[${EDITION}][v0].nsp"
           echo "Downloading Update 1.0.2 (v65536) NSP..."
-          curl -fL --retry 3 --progress-bar -o "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp" "$UPD_URL"
+          fetch_file "$UPD_URL" "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp"
+          check_nsp "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp"
           ls -lh "$WORK_NSP"
           df -h
 
