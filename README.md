@@ -54,7 +54,7 @@
    - `fps`：XS Max 选 `30`（更稳、更省电、不容易因过热或内存闪退）。
    - 如果已在 Secrets 配好链接，下面 3 个 URL 框留空即可。
 4. 等待 macOS 云主机编译完成（P5R 共 30,646 个着色器，首次编译预计需要 **40–90 分钟**）。
-5. 编译完成后，在页面底部的 **Artifacts** 下载 `P5R-A12-iOS18-rootless-*.zip`（解压得到轻量化 IPA 和 `boot_config.xml`，不含 14 GB RomFS），**下载完后建议顺手删掉这次 Actions 记录**。
+5. 编译完成后，直接打开仓库的 **Releases** 页面下载 `P5R-A12-iOS18-rootless.ipa` 和 `boot_config.xml`（不含 14 GB RomFS，手机 Safari 可直接点下）。**注意：公开仓库的 Release 别人也能看到，下载完后请在 Release 页面点删除（顺手把对应 Tag 也删掉）。**
 
 ---
 
