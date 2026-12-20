@@ -27,12 +27,12 @@ if not profiles:
     sys.exit(2)
 
 # Full repository source inventory across all relevant subdirectories
-ALL_SOURCES = sorted(list(dict.fromkeys(
+ALL_SOURCES = sorted(p for p in dict.fromkeys(
     list((DM / 'ios/Sources').glob('*.[mc]')) +
     list((DM / 'gfx/nvn').glob('*.[mc]')) +
     list((DM / 'gfx/tex').glob('*.[mc]')) +
     list((DM / 'host').glob('*.[mc]'))
-)))
+) if not p.stem.endswith('_mac'))
 
 # Check Gen/src if present (from local xcode gen)
 gen_src = DM / 'ios/Gen/src'
