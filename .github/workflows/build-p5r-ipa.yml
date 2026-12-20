@@ -20,15 +20,15 @@ on:
           - '30'
           - '60'
       base_nsp_url:
-        description: '基础版 NSP 直链（留空则自动读取 Secret: P5R_BASE_URL）'
+        description: '游戏本体或整合版链接（支持 XCI/NSP/XCZ/NSZ；留空读 Secret: P5R_BASE_URL）'
         required: false
         default: ''
       update_nsp_url:
-        description: '1.0.2 更新补丁 NSP 直链（留空则自动读取 Secret: P5R_UPDATE_URL）'
+        description: '1.0.2 更新补丁链接（如上传的是整合版请留空；否则留空读 Secret: P5R_UPDATE_URL）'
         required: false
         default: ''
       keys_url:
-        description: 'prod.keys 直链（留空则自动读取 Secret: PROD_KEYS_B64 或 PROD_KEYS_URL）'
+        description: 'prod.keys 链接（留空自动读 Secret: PROD_KEYS_B64 或 PROD_KEYS_URL）'
         required: false
         default: ''
       bundle_id:
@@ -62,9 +62,9 @@ jobs:
       - name: Install macOS build dependencies
         run: |
           brew install xcodegen zstd spirv-cross
-          python3 -m pip install --user --break-system-packages lz4 capstone fonttools gdown
+          python3 -m pip install --user --break-system-packages lz4 capstone fonttools gdown nsz
 
-      - name: Download user-supplied NSPs and prod.keys (never logged)
+      - name: Download user-supplied NSP/XCI (separate or merged) and prod.keys (never logged)
         env:
           INPUT_BASE: ${{ github.event.inputs.base_nsp_url }}
           INPUT_UPD: ${{ github.event.inputs.update_nsp_url }}
@@ -92,22 +92,55 @@ jobs:
             esac
           }
 
-          check_nsp() {
-            local f="$1"
-            local magic
-            magic=$(head -c 4 "$f" | tr -cd '[:print:]')
-            if [ "$magic" != "PFS0" ]; then
-              echo "::error::下载到的文件不是有效的 NSP（文件头为 '$magic' 而非 PFS0）。如果是 Google Drive 链接，请确认权限已临时设为「知道链接的任何人可查看」。"
-              exit 1
-            fi
+          classify_pkg() {
+            python3 - "$1" <<'PY'
+          import struct, sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          with p.open('rb') as f:
+              h = f.read(0x200)
+              if len(h) >= 16 and h[:4] == b'PFS0':
+                  n, st = struct.unpack_from('<II', h, 4)
+                  f.seek(16 + n * 24)
+                  names = f.read(min(st, 1 << 20))
+                  ext = '.nsz' if b'.ncz\x00' in names.lower() else '.nsp'
+              elif len(h) >= 0x104 and h[0x100:0x104] == b'HEAD':
+                  hfs_off = struct.unpack_from('<Q', h, 0x130)[0]
+                  hfs_sz = struct.unpack_from('<Q', h, 0x138)[0]
+                  ext = '.xci'
+                  if hfs_off > 0 and hfs_sz > 0:
+                      f.seek(hfs_off)
+                      root = f.read(min(hfs_sz, 1 << 20))
+                      if root[:4] == b'HFS0':
+                          rn, rst = struct.unpack_from('<II', root, 4)
+                          rstrs = root[16 + rn * 0x40 : 16 + rn * 0x40 + rst]
+                          rbase = hfs_off + 16 + rn * 0x40 + rst
+                          for i in range(rn):
+                              po, psz, pno = struct.unpack_from('<QQI', root, 16 + i * 0x40)
+                              pname = rstrs[pno:rstrs.find(b'\0', pno)]
+                              if pname == b'secure':
+                                  f.seek(rbase + po)
+                                  sec = f.read(1 << 20)
+                                  if b'.ncz\x00' in sec.lower():
+                                      ext = '.xcz'
+                                  break
+              else:
+                  magic = ''.join(chr(b) if 32 <= b < 127 else '.' for b in h[:16])
+                  sys.stderr.write(f"::error::下载到的文件不是有效的 NSP/XCI/NSZ/XCZ（前16字节: {magic}）。如果是 Google Drive 链接，请确认权限已临时设为「知道链接的任何人可查看」。\n")
+                  sys.exit(1)
+          dst = p.with_suffix(ext)
+          p.rename(dst)
+          print(dst)
+          PY
           }
 
           BASE_URL="${INPUT_BASE:-$SECRET_BASE}"
           UPD_URL="${INPUT_UPD:-$SECRET_UPD}"
           KEYS_URL="${INPUT_KEYS:-$SECRET_KEYS_URL}"
 
-          if [ -z "$BASE_URL" ] || [ -z "$UPD_URL" ]; then
-            echo "::error::请先在仓库 Settings -> Secrets -> Actions 中配置 P5R_BASE_URL 和 P5R_UPDATE_URL（支持 Google Drive 分享链接或直链）。"
+          if [ -z "$BASE_URL" ]; then
+            echo "::error::请先在仓库 Settings -> Secrets -> Actions 中配置 P5R_BASE_URL（支持单文件整合版 XCI/NSP/XCZ/NSZ 或基础版；支持 Google Drive 分享链接）。"
             exit 1
           fi
 
@@ -120,18 +153,20 @@ jobs:
             exit 1
           fi
 
-          if [ "$EDITION" = "01004B10157F2000" ]; then
-            UPD_TID="01004B10157F2800"
+          echo "Downloading Base / Merged package..."
+          fetch_file "$BASE_URL" "$WORK_NSP/pkg_base.bin"
+          BASE_FILE=$(classify_pkg "$WORK_NSP/pkg_base.bin")
+          echo "Detected base/merged package: $BASE_FILE"
+
+          if [ -n "$UPD_URL" ]; then
+            echo "Downloading Update 1.0.2 (v65536) package..."
+            fetch_file "$UPD_URL" "$WORK_NSP/pkg_update.bin"
+            UPD_FILE=$(classify_pkg "$WORK_NSP/pkg_update.bin")
+            echo "Detected update package: $UPD_FILE"
           else
-            UPD_TID="01005CA01580E800"
+            echo "No separate update URL provided: treating base package as merged (整合版) XCI/NSP."
           fi
 
-          echo "Downloading Base NSP..."
-          fetch_file "$BASE_URL" "$WORK_NSP/P5R[${EDITION}][v0].nsp"
-          check_nsp "$WORK_NSP/P5R[${EDITION}][v0].nsp"
-          echo "Downloading Update 1.0.2 (v65536) NSP..."
-          fetch_file "$UPD_URL" "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp"
-          check_nsp "$WORK_NSP/P5R[${UPD_TID}][v65536].nsp"
           ls -lh "$WORK_NSP"
           df -h
 

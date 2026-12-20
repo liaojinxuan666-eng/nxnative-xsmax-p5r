@@ -101,62 +101,125 @@ def free_gb(p):
     return shutil.disk_usage(p).free / 2**30
 
 
-# ---- NSP identification ----
-def pfs0_names(path):   # NSP = PFS0: list the file names inside
-    with open(path, 'rb') as f:
-        h = f.read(16)
-        if h[:4] != b'PFS0': return []
-        n, st = struct.unpack_from('<II', h, 4)
-        ent, strs = f.read(n * 0x18), f.read(st)
-    return [strs[o:strs.index(b'\0', o)].decode(errors='replace') for o in (struct.unpack_from('<I', ent, i * 0x18 + 0x10)[0] for i in range(n))]
+# ---- Package identification (NSP / XCI / NSZ / XCZ, separate or merged base+update+DLC) ----
+PACKAGE_SUFFIXES = ('.nsp', '.xci', '.nsz', '.xcz')
+COMPRESSED_SUFFIXES = {'.nsz': '.nsp', '.xcz': '.xci'}
 
 
-def title_of(path):   # [title ID] in the file name, else the ticket name (the first 16 digits of the rights ID = title ID)
-    m = re.search(r'\[([0-9A-Fa-f]{16})\]', path.name)
-    if m: return int(m.group(1), 16)
-    for n in pfs0_names(path):
-        if re.match(r'[0-9A-Fa-f]{32}\.tik$', n): return int(n[:16], 16)
-    return None
+def is_package(path):
+    """Return True if path has a valid NSP/NSZ (PFS0 at 0) or XCI/XCZ (HEAD at 0x100) header."""
+    try:
+        with open(path, 'rb') as f:
+            h = f.read(0x104)
+        return h[:4] == b'PFS0' or h[0x100:0x104] == b'HEAD'
+    except OSError:
+        return False
 
 
-def version_of(path):
-    m = re.search(r'\[v(\d+)\]', path.name)
-    return int(m.group(1)) if m else None
+def list_packages(nsp_dir):
+    return sorted(p for p in nsp_dir.iterdir() if p.is_file() and p.suffix.lower() in PACKAGE_SUFFIXES)
 
 
-def scan_nsps(nsp_dir):
-    """Group by game: {application title ID: {'base': path, 'updates': [(version, path)], 'dlc': [(title ID, version, path)]}}"""
-    fams, unknown = {}, []
-    for p in sorted(nsp_dir.glob('*.nsp')):
-        if p.stat().st_size == 0:   # an empty file left by an incomplete download (the Zelda BotW folder holds a 0-byte DLC NSP next to the complete (1).nsp)
+def read_contents(nx, keys, packages, log, env):
+    """Run `nx_extract <keys> --contents <pkgs...>` to read real CNMT entries from NSP/XCI/NSZ/XCZ."""
+    if not packages:
+        return {}
+    cmd = [str(nx), str(keys), '--contents'] + [str(p) for p in packages]
+    r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', env=env)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(r.stdout + '\n' + r.stderr)
+    out, cur = {}, None
+    for line in r.stdout.splitlines():
+        m = re.match(r'^package (\d+) ', line)
+        if m:
+            idx = int(m.group(1))
+            cur = packages[idx] if 0 <= idx < len(packages) else None
+            if cur is not None: out[cur] = []
+            continue
+        if cur is None:
+            continue
+        m = re.match(r'^content (\S+) ([0-9a-fA-F]{16}) (\d+)$', line)
+        if m:
+            out[cur].append((m.group(1), int(m.group(2), 16), int(m.group(3))))
+        elif line.startswith('[RED]') and not out[cur]:
+            out[cur] = line
+    return out
+
+
+def decompress_if_needed(p, out_dir, keys, logs, env):
+    """Decompress .nsz -> .nsp or .xcz -> .xci on demand via nsz."""
+    suf = p.suffix.lower()
+    if suf not in COMPRESSED_SUFFIXES:
+        return p
+    target_ext = COMPRESSED_SUFFIXES[suf]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / (p.stem + target_ext)
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+    say(f'解压 {p.name} → {out_path.name} | decompressing {p.name}')
+    cmd = [sys.executable, '-c', "import sys; sys.argv[0]='nsz'; from nsz import main; main()", '-D', '--keys', str(keys), '-o', str(out_dir), str(p)]
+    run(cmd, logs / f'nsz_{p.stem}.log', env=env)
+    if not out_path.is_file():
+        cands = sorted(out_dir.glob('*' + target_ext))
+        if cands:
+            out_path = cands[0]
+        else:
+            raise BuildError(f'nsz 解压后未找到 {out_path.name} | decompressed file not found after nsz -D')
+    return out_path
+
+
+def scan_nsps(nsp_dir, nx, keys, log, env):
+    """Group by game: {application title ID: {'base': path, 'updates': [(version, path)], 'dlc': [(title ID, version, path)]}}.
+    Supports separate NSP/XCI files as well as merged/integrated (整合版) XCI or NSP holding base + update + DLC in one file."""
+    fams, packages = {}, []
+    listing = list_packages(nsp_dir)
+    for p in listing:
+        if p.stat().st_size == 0:
             say(f'跳过空文件 | skipping an empty file: {p.name}'); continue
-        tid = title_of(p)
-        if tid is None: unknown.append(p); continue
-        low = tid & 0xFFF   # base …000, update …800, DLC = base + 0x1000 + index
-        app = tid if low == 0 else tid & ~0xFFF if low == 0x800 else (tid & ~0xFFF) - 0x1000
-        f = fams.setdefault(app, {'base': None, 'updates': [], 'dlc': []})
-        if low == 0: f['base'] = p
-        elif low == 0x800: f['updates'].append((version_of(p), p))
-        else: f['dlc'].append((tid, version_of(p), p))
-    if len(fams) == 1 and len(unknown) == 1 and next(iter(fams.values()))['base'] is None:   # a base game converted from a cartridge may have neither tags nor a ticket; build IDs are checked afterwards
-        next(iter(fams.values()))['base'] = unknown[0]
-    if not fams: raise BuildError(f'{nsp_dir} 里没有认得出标题号的 NSP | no NSP with a readable title ID in {nsp_dir}')
-    if len(fams) > 1: raise BuildError('文件夹里有不止一个游戏，一个文件夹放一个游戏 | more than one game in the folder, keep one game per folder: ' + ', '.join(f'{t:016X}' for t in fams))
+        if not is_package(p):
+            say(f'跳过 {p.name}：既不是 NSP/NSZ（PFS0）也不是 XCI/XCZ（HEAD@0x100）| skipping invalid package {p.name}'); continue
+        packages.append(p)
+    if not packages:
+        raise BuildError(f'{nsp_dir} 里没有有效的 NSP / XCI / NSZ / XCZ 文件 | no valid NSP / XCI / NSZ / XCZ files in {nsp_dir}')
+    metas = read_contents(nx, keys, packages, log, env)
+    kinds = {'Application': '基础版/base', 'Patch': '更新/update', 'AddOnContent': 'DLC'}
+    for p in packages:
+        m = metas.get(p, [])
+        cs = [] if isinstance(m, str) else [(t, i, v) for t, i, v in m if t in kinds]
+        if not cs:
+            say(f'跳过 {p.name}：读不出有效内容元数据（{m}）| skipping {p.name}: no readable content meta ({m})'); continue
+        if len(cs) > 1:
+            say(f'检测到整合包 | merged package {p.name}: ' + ', '.join(f'{kinds[t]} {i:016X} v{v}' for t, i, v in cs))
+        for t, tid, ver in cs:
+            low = tid & 0xFFF
+            app = tid if low == 0 else tid & ~0xFFF if low == 0x800 else (tid & ~0xFFF) - 0x1000
+            f = fams.setdefault(app, {'base': None, 'updates': [], 'dlc': []})
+            if t == 'Application' or low == 0: f['base'] = p
+            elif t == 'Patch' or low == 0x800: f['updates'].append((ver, p))
+            else: f['dlc'].append((tid, ver, p))
+    if not fams:
+        raise BuildError(f'{nsp_dir} 里没有认得出标题号的 NSP / XCI（请确认 prod.keys 版本足够新）| no NSP / XCI with readable content meta in {nsp_dir}')
+    if len(fams) > 1:
+        raise BuildError('文件夹里有不止一个游戏，一个文件夹放一个游戏 | more than one game in the folder: ' + ', '.join(f'{t:016X}' for t in fams))
     app, fam = next(iter(fams.items()))
-    if fam['base'] is None: raise BuildError(f'{nsp_dir} 里没找到基础版 NSP（标题号 {app:016X}）| no base game NSP found (title ID {app:016X})')
+    if fam['base'] is None:
+        raise BuildError(f'{nsp_dir} 里没找到基础版（标题号 {app:016X}）| no base game found (title ID {app:016X})')
     return app, fam
 
 
 def pick_nsps(fam, versions):
-    """For each wanted version, (base game, update or None): v0 = the base game alone, v<N> = the base game + the update with version number N"""
+    """For each wanted version, (base game, update or None): v0 = the base game alone, v<N> = the base game + the update with version number N (may be the same merged file)."""
     say(f'基础版 | base: {fam["base"].name}')
     out = {}
     for ver in versions:
         if ver == 'v0': out[ver] = (fam['base'], None); continue
         n = int(ver[1:])
-        upd = [u for v, u in fam['updates'] if v == n] or [u for v, u in fam['updates'] if v is None and len(fam['updates']) == 1]   # without a version in the file name only a single update is accepted; build IDs are checked afterwards
-        if not upd: raise BuildError(f'没找到更新 {ver} 的 NSP（游戏档案要这些版本：{", ".join(versions)}）| no NSP for update {ver} (the game profile needs these versions: {", ".join(versions)})')
-        say(f'更新 {ver} | update {ver}: {upd[0].name}'); out[ver] = (fam['base'], upd[0])
+        upd = [u for v, u in fam['updates'] if v == n] or [u for v, u in fam['updates'] if v is None and len(fam['updates']) == 1]
+        if not upd:
+            have = ', '.join(f'v{v}' for v, _ in fam['updates']) or '无/none'
+            raise BuildError(f'没找到更新 {ver}（文件里检测到的更新版本：{have}；档案需要：{", ".join(versions)}）| no update {ver} found (found: {have})')
+        say(f'更新 {ver} | update {ver}: {upd[0].name}' + ('（整合包内 | inside merged package）' if upd[0] == fam['base'] else ''))
+        out[ver] = (fam['base'], upd[0])
     return out
 
 
@@ -290,22 +353,24 @@ def _importable(m):
     except ImportError: return False
 
 
-def extract(nx, keys, ex, name, base, upd, cmp_dir, logs, g):
+def extract(nx, keys, ex, name, base, upd, cmp_dir, logs, g, app, nsz_dir, env):
     dst, marker = ex / name, g.get('romfs_marker')
     if (dst / 'ExeFS' / 'main').exists() and (dst / 'RomFS' / marker).exists():
         say(f'沿用已解出的 {name} | reusing the extracted {name}: {dst}')
     else:
+        b = decompress_if_needed(base, nsz_dir, keys, logs, env)
+        u = None if upd is None else (b if upd == base else decompress_if_needed(upd, nsz_dir, keys, logs, env))
         tmp = ex / (name + '.partial'); rmtree(tmp)
         say(f'解包 {name} | extracting {name} → {dst}')
-        run([nx, keys, base, upd or '-', tmp] + ([cmp_dir] if cmp_dir else []), logs / f'extract_{name}.log')
+        cmd = [nx, keys, b, u or '-', tmp] + ([cmp_dir] if cmp_dir else []) + ['--app', f'{app:016X}']
+        run(cmd, logs / f'extract_{name}.log', env=env)
         check_build(tmp, name, g); swap_in(tmp, dst)
     check_build(dst, name, g)
     return dst
 
 
-def extract_aoc(nx, keys, work, app, fam, logs):
-    """DLC NSPs in the folder → <id>_build/aoc/<index>/ (the RomFS of each one's data NCA; index = title ID − base − 0x1000). The host reports these indices as owned and mounts them (DM_AOC_DIR).
-    Returns None without DLC. DLC packages are small (121 KB each for Engage, the content itself is in the update), so they are extracted again every time"""
+def extract_aoc(nx, keys, work, app, fam, logs, nsz_dir, env):
+    """DLC packages (standalone or inside merged XCI/NSP) → <id>_build/aoc/<index>/ (index = title ID − base − 0x1000)."""
     if not fam['dlc']: return None
     tmp = work / 'aoc.partial'; rmtree(tmp)
     best = {}   # when one DLC comes in several copies, take the highest version, and the largest of equal versions
@@ -314,8 +379,9 @@ def extract_aoc(nx, keys, work, app, fam, logs):
         if tid not in best or k > best[tid][0]: best[tid] = (k, p)
     for tid, (_, p) in sorted(best.items()):
         idx = tid - app - 0x1000
-        say(f'DLC 序号 {idx} | DLC index {idx}: {p.name}')
-        run([nx, keys, '--aoc', p, tmp / str(idx)], logs / f'aoc_{idx}.log')
+        src = decompress_if_needed(p, nsz_dir, keys, logs, env)
+        say(f'DLC 序号 {idx} | DLC index {idx}: {src.name} ({tid:016X})')
+        run([nx, keys, '--aoc', src, tmp / str(idx), f'{tid:016X}'], logs / f'aoc_{idx}.log', env=env)
     swap_in(tmp, work / 'aoc')
     return work / 'aoc'
 
@@ -420,12 +486,15 @@ def main(args=None):
             if os.path.isdir(cand):
                 env['DOTNET_ROOT'] = cand; os.environ['DOTNET_ROOT'] = cand; break
     py = sys.executable
-    app, fam = scan_nsps(nsp_dir)
+    if not shutil.which('dotnet', path=env['PATH']): raise BuildError('找不到 dotnet（.NET SDK 10）| dotnet not found (.NET SDK 10)')
+    scan_work = nsp_dir / '.nx_tools'
+    say('编译 nx_extract（支持 NSP / XCI / NSZ / XCZ 及整合版）| building nx_extract')
+    nx = build_nx_extract(repo, scan_work, scan_work / 'logs', env)
+    app, fam = scan_nsps(nsp_dir, nx, keys, scan_work / 'logs/contents.log', env)
     g = gamemod.by_title(app)
     if g is None:   # no game profile: survey only
         missing = [m for m in ('lz4.block', 'capstone') if not _importable(m)]
         if missing: raise BuildError(f'当前 Python（{sys.executable}）缺模块 | the current Python is missing modules: {", ".join(missing)}')
-        if not shutil.which('dotnet', path=env['PATH']): raise BuildError('找不到 dotnet（.NET SDK 10）| dotnet not found (.NET SDK 10)')
         return survey(nsp_dir, app, fam, keys, repo, py, env)
     say(f'游戏档案 | game profile: {g.id}')
     builds, need = g.builds(), g.words('shader_versions')
@@ -462,21 +531,21 @@ def main(args=None):
     picks = pick_nsps(fam, versions)
 
     ex = work / 'extract'; ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
+    nsz_dir = work / 'nsz_dec'
     gb = sum({p.stat().st_size for b, u in picks.values() for p in (b, u) if p}) / 2**30 + 6   # extraction + shader cache + slack
     if os.environ.get('DM_SKIP_SPACE_CHECK') != '1' and free_gb(work) < gb and not all((ex / v).exists() for v in versions):
         raise BuildError(f'{work} 所在的卷剩余不足 {gb:.0f} GB | less than {gb:.0f} GB free on the volume of {work}')
-    say('编译 nx_extract | building nx_extract')
-    nx = build_nx_extract(repo, work, logs, env)
     dirs, clone = {}, None
     for ver in versions:   # the base game is extracted alone first; later updates clone against its RomFS
         b, u = picks[ver]
-        dirs[ver] = extract(nx, keys, ex, ver, b, u, clone, logs, g)
+        dirs[ver] = extract(nx, keys, ex, ver, b, u, clone, logs, g, app, nsz_dir, env)
         if u is None and clone is None and can_clone(ex): clone = dirs[ver] / 'RomFS'
     game = dirs[pkg_ver]
-    aoc = extract_aoc(nx, keys, work, app, fam, logs)
+    aoc = extract_aoc(nx, keys, work, app, fam, logs, nsz_dir, env)
+    rmtree(nsz_dir)
     if os.environ.get('DM_DELETE_NSPS_AFTER_EXTRACT') == '1':
-        say('CI 省空间：已解包完成，删除临时 NSP 文件 | CI space reclaim: deleting temporary NSP files after extraction')
-        for p in sorted(nsp_dir.glob('*.nsp')):
+        say('CI 省空间：已解包完成，删除临时游戏镜像文件 | CI space reclaim: deleting temporary package files after extraction')
+        for p in list_packages(nsp_dir):
             try: p.unlink()
             except OSError: pass
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
